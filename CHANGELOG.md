@@ -15,9 +15,10 @@ The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,
   list. Keypad `Enter` applies like `Enter`.
 - All earlier keys keep working: `Esc`, `q`, `Tab`, `Shift+Tab`, the
   arrows and `h` `j` `k` `l`, PgUp/PgDn, Home/End, `Space`, `Enter`,
-  `Ctrl+D`, `d`, `a`, `s`, in either case. Ctrl or Alt held with a key that
-  has no Ctrl or Alt binding (for example `Ctrl+S`, `Alt+Q`) no longer does
-  what the bare key does; those never were keys of their own.
+  `Ctrl+D`, `d`, `a`, `s`, in either case. A key with modifiers the table
+  does not list does what it did in 0.4.0 (for example `Ctrl+S`, `Alt+Q`,
+  `Shift+Left`, `Ctrl+Shift+Tab`); only Super combinations no longer reach
+  NIRU Wallpaper, since the window manager owns Super.
 - HiDPI: the window lays out in logical pixels and draws them, the
   pictures included, at the suite's scale (`NIRU_UI_SCALE`, `ui_scale` in
   `~/.config/niruwm/appearance.toml`, else `Xft.dpi`), and opens at its size

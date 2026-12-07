@@ -2313,6 +2313,7 @@ impl ApplyJob {
 /// point, so one table serves every layout.
 const K_ESCAPE: u32 = 0xff1b;
 const K_TAB: u32 = 0xff09;
+const K_ISO_LEFT_TAB: u32 = 0xfe20;
 const K_RETURN: u32 = 0xff0d;
 const K_LEFT: u32 = 0xff51;
 const K_UP: u32 = 0xff52;
@@ -2970,12 +2971,17 @@ fn handle_event(
                 }
                 return Ok(Flow::Continue);
             }
-            if act == Some(K::PrevFocus) {
+            // A key the table does not list is read as 0.4.0 read it: by
+            // its symbol whatever the modifiers (Ctrl+S, Alt+Q, Shift+Left
+            // and Ctrl+Shift+Tab keep working). Super is the window
+            // manager's.
+            let legacy_back = act.is_none()
+                && (key == K_ISO_LEFT_TAB || k.shift && key == K_TAB);
+            if act == Some(K::PrevFocus) || legacy_back && !k.logo {
                 ui.focus = move_focus(state, ui.focus, false);
                 return Ok(Flow::Continue);
             }
-            if act.is_none() {
-                // Only the keys of the table act.
+            if act.is_none() && k.logo {
                 return Ok(Flow::Continue);
             }
             // An arrow, keypad Enter and the rest by their key.
