@@ -2975,8 +2975,7 @@ fn handle_event(
             // its symbol whatever the modifiers (Ctrl+S, Alt+Q, Shift+Left
             // and Ctrl+Shift+Tab keep working). Super is the window
             // manager's.
-            let legacy_back = act.is_none()
-                && (key == K_ISO_LEFT_TAB || k.shift && key == K_TAB);
+            let legacy_back = act.is_none() && (key == K_ISO_LEFT_TAB || k.shift && key == K_TAB);
             if act == Some(K::PrevFocus) || legacy_back && !k.logo {
                 ui.focus = move_focus(state, ui.focus, false);
                 return Ok(Flow::Continue);
