@@ -7,6 +7,7 @@ license = "MIT"
 description = "Graphical wallpaper settings for the NIRUX desktop"
 
 [dependencies]
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.4.0" }
 toml = "0.8"
 x11rb = { version = "0.13", features = ["randr"] }
 # 0.25.8 keeps decode limits and the WebP/BMP decoders available while the
