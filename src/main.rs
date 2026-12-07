@@ -9,7 +9,6 @@ mod import;
 mod keyboard;
 mod preview;
 mod screens;
-mod text;
 mod theme;
 mod thumbs;
 mod watch;
@@ -18,9 +17,11 @@ mod window;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
+    nirukit::app::init("niruwallpaper");
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None | Some("open") => run_window(),
+        None | Some("open") => run_window(started),
         // A text view of what the window would show, for scripts and for
         // checking an installation without a display.
         Some("status") => print_status(),
@@ -142,23 +143,33 @@ fn print_list() -> ExitCode {
     }
 }
 
-fn run_window() -> ExitCode {
-    let mut state = match window::load() {
+fn run_window(started: std::time::Instant) -> ExitCode {
+    let state = match window::load() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("niruwallpaper: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let palette = theme::load();
-    let mut win = match window::App::open() {
-        Ok(w) => w,
+    // One connection: the screens are read on it before the window opens,
+    // and NIRUKIT's shell opens the window on it.
+    let opened = x11rb::connect(None)
+        .map_err(|e| e.to_string())
+        .and_then(|(c, screen)| {
+            window::check_screen(&c)?;
+            let screens = screens::read(&c, screen)?;
+            let app = window::App::new(screens, screen)?;
+            Ok((c, screen, app))
+        });
+    let (c, screen, app) = match opened {
+        Ok(opened) => opened,
         Err(e) => {
             eprintln!("niruwallpaper: cannot open a window: {e}");
             return ExitCode::FAILURE;
         }
     };
-    match window::run(&mut win, &mut state, palette) {
+    let mut win = window::Win::new(app, state);
+    match window::run(&mut win, (c, screen), started) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("niruwallpaper: {e}");

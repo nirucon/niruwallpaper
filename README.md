@@ -154,6 +154,7 @@ NIRUWM publishes what it rendered.
 | `~/.config/niruwm/config.toml` | Every wallpaper setting, written only by `niructl` |
 | `~/Pictures/Wallpapers` | Default directory for your own pictures |
 | `$XDG_CACHE_HOME/niruwallpaper/thumbs-v2` | Regenerable preview cache |
+| `$XDG_CACHE_HOME/niruwallpaper/font-*.txt` | The font `fc-match` found, so later starts skip it (NIRUKIT) |
 
 Previews are keyed on the file's path, size, modification time and a sample of
 its content, so a replaced file never shows a stale picture. PNG, JPEG, WebP
@@ -189,8 +190,10 @@ sh tests/cli-smoke.sh target/release/niruwallpaper
 cargo test --locked --test xvfb -- --ignored
 ```
 
-Dependencies are the ones the suite already uses: `x11rb` for X11 and RandR,
-`image` for previews and `ab_glyph` for text. Changes should preserve NIRUWM's
+Dependencies are the ones the suite already uses:
+[NIRUKIT](https://github.com/nirucon/nirukit) (the suite's X11 toolkit:
+window, theme, text and drawing), `x11rb` for X11 and RandR, and `image` for
+previews. Changes should preserve NIRUWM's
 ownership of wallpaper state and use the existing `niructl` interface.
 
 ## Status, disclaimer and how it's made

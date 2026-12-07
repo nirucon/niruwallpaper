@@ -1,6 +1,6 @@
 [package]
 name = "niruwallpaper"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -13,7 +13,6 @@ x11rb = { version = "0.13", features = ["randr"] }
 # 0.25.8 keeps decode limits and the WebP/BMP decoders available while the
 # locked build still compiles with Rust 1.85; later 0.25 releases require 1.88.
 image = { version = "0.25.8", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
-ab_glyph = "0.2"
 # poll(2) for the event loop, already used throughout the suite.
 libc = "0.2"
 

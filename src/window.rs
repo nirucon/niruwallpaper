@@ -1,8 +1,9 @@
 //! The window: layout, keys and painting.
 //!
-//! Drawing is immediate mode into a backing pixmap. Every event that changes
-//! state schedules a full repaint, which is then copied to the window in one
-//! request, so nothing flickers and the state machine stays small.
+//! Drawing is immediate mode on NIRUKIT. Every event that changes state
+//! schedules a full repaint, which NIRUKIT's shell draws tile by tile into
+//! shared memory and sends, so nothing flickers and the state machine stays
+//! small.
 
 use std::{
     path::{Path, PathBuf},
@@ -14,12 +15,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nirukit::{
+    canvas::{Canvas, Rect},
+    shell::{self, Frame, KeyEv, Mouse, Redraw},
+    text::{Size, Text},
+    x::{Kind, X},
+};
+use std::cell::RefCell;
 use x11rb::{
     connection::Connection,
     protocol::{randr::ConnectionExt as _, xproto::*, Event},
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
-    COPY_DEPTH_FROM_PARENT,
 };
 
 use crate::backend::{self, Change, Status, Wallpaper};
@@ -337,7 +344,7 @@ pub fn refresh(state: &mut State) -> Result<bool, String> {
 /// Refuse to run over a screen that cannot take a 24-bit image.
 ///
 /// Returns the error text; the caller decides whether it is fatal.
-fn check_screen(c: &RustConnection) -> Result<(), String> {
+pub fn check_screen(c: &RustConnection) -> Result<(), String> {
     let root = c
         .get_geometry(c.setup().roots[0].root)
         .map_err(|e| e.to_string())?
@@ -352,36 +359,6 @@ fn check_screen(c: &RustConnection) -> Result<(), String> {
     Ok(())
 }
 
-fn intern(c: &RustConnection) -> Result<Vec<(&'static str, u32)>, String> {
-    const NAMES: [&str; 6] = [
-        "UTF8_STRING",
-        "WM_PROTOCOLS",
-        "WM_DELETE_WINDOW",
-        "_NET_WM_NAME",
-        "_NET_WM_WINDOW_TYPE",
-        WALLPAPER_STATE,
-    ];
-    let mut out = Vec::new();
-    for name in NAMES {
-        let atom = c
-            .intern_atom(false, name.as_bytes())
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?
-            .atom;
-        out.push((name, atom));
-    }
-    Ok(out)
-}
-
-fn atom_id(atoms: &[(&'static str, u32)], name: &str) -> u32 {
-    atoms
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, a)| *a)
-        .unwrap_or(0)
-}
-
 /// A thumbnail that arrived from a worker thread.
 pub struct Thumb {
     pub path: PathBuf,
@@ -392,21 +369,15 @@ pub struct Thumb {
 }
 
 pub struct App {
-    c: RustConnection,
-    win: Window,
-    gc: Gcontext,
-    back: x11rb::protocol::xproto::Pixmap,
     w: u16,
     h: u16,
-    atoms: Vec<(&'static str, u32)>,
+    /// `_NIRUWM_WALLPAPER_STATE`, interned when the window opens.
+    wallpaper_state: Atom,
     pub palette: Palette,
-    font: crate::text::Font,
+    text: RefCell<Text>,
+    /// NIRUWM's font size over the 15 points the layout was made for.
+    scale: f32,
     keys: Keys,
-    /// True when the server wants the least significant byte first, which
-    /// decides whether a pixel is uploaded as BGRX or RGBX.
-    image_lsb: bool,
-    root: Window,
-    depth: u8,
     /// Decoded previews, so a repaint never decodes an image. A failure is
     /// kept too, so a broken file is not retried on every repaint.
     thumbs: thumbs::Cache,
@@ -425,7 +396,7 @@ pub struct App {
     watcher: watch::Watcher,
     /// Debounces those changes into one refresh.
     debounce: watch::Debounce,
-    /// Workers write here to wake the event loop.
+    /// Workers wake the event loop through this.
     wake: Arc<watch::Wake>,
     /// The Apply in progress and the channel its worker answers on.
     apply_job: ApplyJob,
@@ -434,164 +405,84 @@ pub struct App {
     /// Copies made by "Add pictures" come back on this channel.
     import_done: Sender<Vec<Result<PathBuf, String>>>,
     import_results: Receiver<Vec<Result<PathBuf, String>>>,
-    /// True when a monitor configuration change was seen; the screens are
-    /// then re-read from RandR without waiting for the next refresh.
-    screens_dirty: bool,
+    /// When a monitor configuration change was seen; the desktop is then
+    /// asked again once the events that came with it are handled.
+    screens_changed: Option<Instant>,
+}
+
+/// NIRUWM's font: `font_path` and `font_size` (points) of `config.toml`,
+/// overridden by `appearance.toml`, as NIRUWM reads them.
+fn shared_font() -> (Option<String>, f32) {
+    let root = theme::config_dir();
+    let mut path = None;
+    let mut size = 15.0f32;
+    for name in ["config.toml", "appearance.toml"] {
+        let Some(doc) = nirukit::theme::read_toml(&root.join(name)) else {
+            continue;
+        };
+        if let Some(value) = doc.get("font_path").and_then(|v| v.as_str()) {
+            path = Some(value.to_owned());
+        }
+        if let Some(value) = doc
+            .get("font_size")
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)))
+        {
+            if value.is_finite() && (8.0..=36.0).contains(&value) {
+                size = value as f32;
+            }
+        }
+    }
+    let path = path.map(|p| match p.strip_prefix("~/") {
+        Some(rest) => nirukit::theme::home()
+            .join(rest)
+            .to_string_lossy()
+            .into_owned(),
+        None => p,
+    });
+    (path, size)
+}
+
+/// The suite's monospace font, or NIRUWM's own font when it loads.
+fn load_text() -> Result<(Text, f32), String> {
+    let (path, size) = shared_font();
+    let text = match path.and_then(|p| Text::new(Some(&p)).ok()) {
+        Some(text) => text,
+        None => Text::new(None)?,
+    };
+    Ok((text, size / 15.0))
 }
 
 impl App {
-    pub fn open() -> Result<Self, String> {
-        let (c, screen) = x11rb::connect(None).map_err(|e| e.to_string())?;
-        check_screen(&c)?;
-        let screens = screens::read(&c, screen)?;
+    /// The window's state before it opens: `screens` were read from RandR
+    /// on the connection `xscreen` belongs to.
+    pub fn new(screens: Vec<Screen>, xscreen: usize) -> Result<Self, String> {
         let seen_screens = screens
             .iter()
             .map(|s| format!("{}:{},{},{}x{}", s.name, s.x, s.y, s.width, s.height))
             .collect::<Vec<_>>()
             .join(";");
-        let root = c.setup().roots[screen].root;
-        let atoms = intern(&c)?;
         let palette = theme::load();
-        let font = crate::text::Font::load(palette);
-        let keys = Keys::new(&c)?;
-        let image_lsb =
-            c.setup().image_byte_order == x11rb::protocol::xproto::ImageOrder::LSB_FIRST;
-
-        let win = c.generate_id().map_err(|e| e.to_string())?;
-        c.create_window(
-            COPY_DEPTH_FROM_PARENT,
-            win,
-            root,
-            0,
-            0,
-            WIDTH,
-            HEIGHT,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            0,
-            &CreateWindowAux::new()
-                .background_pixel(palette.background)
-                .event_mask(
-                    EventMask::EXPOSURE
-                        | EventMask::KEY_PRESS
-                        | EventMask::BUTTON_PRESS
-                        | EventMask::BUTTON_RELEASE
-                        // Motion only while a button is held, for dragging
-                        // the scrollbar; hovering wakes nothing.
-                        | EventMask::BUTTON1_MOTION
-                        | EventMask::STRUCTURE_NOTIFY
-                        | EventMask::FOCUS_CHANGE,
-                ),
-        )
-        .map_err(|e| e.to_string())?;
-        // The drawing resources are created after the window exists: a pixmap
-        // created before it is not tied to the window's screen and every
-        // operation on it fails with a BadDrawable.
-        let gc = c.generate_id().map_err(|e| e.to_string())?;
-        let back = c.generate_id().map_err(|e| e.to_string())?;
-        c.create_gc(gc, win, &CreateGCAux::new())
-            .map_err(|e| e.to_string())?;
-        // The backing pixmap belongs to the root window, not to this window.
-        // A pixmap created on the window with depth 0 looks valid but every
-        // draw into it fails with BadDrawable, and one created on the window
-        // rejects 32-bit PutImage with BadMatch.
-        let depth = c
-            .get_geometry(root)
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?
-            .depth;
-        c.create_pixmap(depth, back, root, WIDTH, HEIGHT)
-            .map_err(|e| e.to_string())?;
-        c.sync().map_err(|e| e.to_string())?;
-
-        let name = APP_NAME.as_bytes();
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_NAME,
-            AtomEnum::STRING,
-            name,
-        )
-        .map_err(|e| e.to_string())?;
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            atom_id(&atoms, "_NET_WM_NAME"),
-            atom_id(&atoms, "UTF8_STRING"),
-            name,
-        )
-        .map_err(|e| e.to_string())?;
-        c.change_property8(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            format!("{APP_ID}\0{APP_ID}\0").as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-        // A resizable window with a preferred size and the smallest size the
-        // layout supports, so it stays usable on a small screen and gains room
-        // on a wide one.
-        let hints = normal_hints();
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_NORMAL_HINTS,
-            AtomEnum::WM_SIZE_HINTS,
-            &hints,
-        )
-        .map_err(|e| e.to_string())?;
-        c.change_property32(
-            PropMode::REPLACE,
-            win,
-            atom_id(&atoms, "WM_PROTOCOLS"),
-            AtomEnum::ATOM,
-            &[atom_id(&atoms, "WM_DELETE_WINDOW")],
-        )
-        .map_err(|e| e.to_string())?;
-        c.map_window(win).map_err(|e| e.to_string())?;
-        c.sync().map_err(|e| e.to_string())?;
-        // Ask for RandR events so a monitor change makes the window re-read
-        // its screens; a server without RandR keeps working without them.
-        let _ = c.randr_select_input(root, x11rb::protocol::randr::NotifyMask::SCREEN_CHANGE);
-
-        // NIRUWM publishes what it rendered as a root window property; its
-        // change is the cue to look again, so the root's property changes
-        // are selected too.
-        c.change_window_attributes(
-            root,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-        )
-        .map_err(|e| e.to_string())?;
+        let (text, scale) = load_text()?;
         let watcher = watch::Watcher::new()?;
-        let wake = Arc::new(watch::Wake::new()?);
-
+        let wake = Arc::new(watch::Wake::new());
         let (requests, work) = mpsc::channel::<(u64, PathBuf)>();
         let (done, results) = mpsc::channel::<(u64, Thumb)>();
         spawn_workers(work, done, wake.clone());
         let (apply_done, apply_results) = mpsc::channel::<(u64, ApplyResult)>();
         let (import_done, import_results) = mpsc::channel();
-
         Ok(Self {
-            c,
-            win,
-            gc,
-            back,
             w: WIDTH,
             h: HEIGHT,
-            atoms,
+            wallpaper_state: 0,
             palette,
-            font,
-            keys,
-            image_lsb,
-            root,
-            depth,
+            text: RefCell::new(text),
+            scale,
+            keys: Keys::from_map(8, 1, &[]),
             thumbs: thumbs::Cache::new(PREVIEW_CACHE),
             in_flight: std::collections::HashSet::new(),
             screens,
             seen_screens,
-            xscreen: screen,
+            xscreen,
             requests,
             results,
             request_serial: 0,
@@ -603,8 +494,69 @@ impl App {
             apply_results,
             import_done,
             import_results,
-            screens_dirty: false,
+            screens_changed: None,
         })
+    }
+
+    /// What the shell does not set up: the preferred and smallest size,
+    /// the theme's background behind the first frame, only the events this
+    /// window uses (no hover: motion only while a button is held), RandR
+    /// screen changes and NIRUWM's rendered state on the root window.
+    fn opened(&mut self, x: &mut X) -> Result<(), String> {
+        self.wallpaper_state =
+            x.c.intern_atom(false, WALLPAPER_STATE.as_bytes())
+                .map_err(|e| e.to_string())?
+                .reply()
+                .map_err(|e| e.to_string())?
+                .atom;
+        x.c.change_property32(
+            PropMode::REPLACE,
+            x.win,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &normal_hints(),
+        )
+        .map_err(|e| e.to_string())?;
+        x.c.change_window_attributes(
+            x.win,
+            &ChangeWindowAttributesAux::new()
+                .background_pixel(self.palette.background)
+                .event_mask(
+                    EventMask::EXPOSURE
+                        | EventMask::KEY_PRESS
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        // Motion only while a button is held, for dragging
+                        // the scrollbar; hovering wakes nothing.
+                        | EventMask::BUTTON1_MOTION
+                        | EventMask::STRUCTURE_NOTIFY
+                        | EventMask::FOCUS_CHANGE
+                        | EventMask::VISIBILITY_CHANGE,
+                ),
+        )
+        .map_err(|e| e.to_string())?;
+        // Ask for RandR events so a monitor change makes the window re-read
+        // its screens; a server without RandR keeps working without them.
+        let _ =
+            x.c.randr_select_input(x.root, x11rb::protocol::randr::NotifyMask::SCREEN_CHANGE);
+        Ok(())
+    }
+
+    /// The font at `size` points of the 15-point layout, scaled by
+    /// NIRUWM's font size.
+    fn size(&self, size: f32) -> Size {
+        self.text.borrow().size(size * self.scale)
+    }
+
+    /// The height of a label's box at `size`.
+    fn line_h(&self, size: f32) -> i16 {
+        let size = self.size(size);
+        (size.ascent + self.text.borrow().descent(size).ceil().abs() as i32).max(1) as i16
+    }
+
+    fn width(&self, text: &str, size: f32) -> i16 {
+        let size = self.size(size);
+        self.text.borrow_mut().width(text, size) as i16
     }
 
     /// Watch the directories the current report names.
@@ -616,8 +568,8 @@ impl App {
     }
 
     /// Re-read the screens from RandR. Returns true when they changed.
-    pub fn reread_screens(&mut self) -> bool {
-        let Ok(screens) = screens::read(&self.c, self.xscreen) else {
+    pub fn reread_screens(&mut self, x: &X) -> bool {
+        let Ok(screens) = screens::read(&x.c, self.xscreen) else {
             return false;
         };
         let seen = screens
@@ -633,198 +585,13 @@ impl App {
         true
     }
 
-    fn resize_backing(&mut self) -> Result<(), String> {
-        let pixmap = self.c.generate_id().map_err(|e| e.to_string())?;
-        self.c
-            .create_pixmap(self.depth, pixmap, self.root, self.w, self.h)
-            .map_err(|e| e.to_string())?;
-        let old = std::mem::replace(&mut self.back, pixmap);
-        self.c.free_pixmap(old).map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    /// A one-pixel focus ring just outside a control.
-    fn ring(&self, r: Rectangle) -> Result<(), String> {
-        let outer = Rectangle {
-            x: r.x - 2,
-            y: r.y - 2,
-            width: r.width + 4,
-            height: r.height + 4,
-        };
-        for edge in [
-            Rectangle {
-                width: outer.width,
-                height: 1,
-                ..outer
-            },
-            Rectangle {
-                y: outer.y + outer.height as i16 - 1,
-                width: outer.width,
-                height: 1,
-                ..outer
-            },
-            Rectangle {
-                width: 1,
-                height: outer.height,
-                ..outer
-            },
-            Rectangle {
-                x: outer.x + outer.width as i16 - 1,
-                width: 1,
-                height: outer.height,
-                ..outer
-            },
-        ] {
-            self.fill(self.palette.foreground, edge)?;
-        }
-        Ok(())
-    }
-
-    /// Limit drawing to one rectangle, or lift the limit.
-    fn clip(&self, rect: Option<Rectangle>) -> Result<(), String> {
-        match rect {
-            Some(r) => self
-                .c
-                .set_clip_rectangles(ClipOrdering::UNSORTED, self.gc, 0, 0, &[r])
-                .map_err(|e| e.to_string())
-                .map(drop),
-            None => self
-                .c
-                .change_gc(self.gc, &ChangeGCAux::new().clip_mask(x11rb::NONE))
-                .map_err(|e| e.to_string())
-                .map(drop),
-        }
-    }
-
-    fn fill(&self, colour: u32, rect: Rectangle) -> Result<(), String> {
-        if rect.width == 0 || rect.height == 0 {
-            return Ok(());
-        }
-        self.c
-            .change_gc(self.gc, &ChangeGCAux::new().foreground(colour))
-            .map_err(|e| e.to_string())?;
-        self.c
-            .poly_fill_rectangle(self.back, self.gc, &[rect])
-            .map_err(|e| e.to_string())?
-            .check()
-            .map_err(|e| e.to_string())
-    }
-
-    /// Copy RGBA pixels into the backing pixmap.
-    ///
-    /// Three bytes per pixel with each scanline padded to four, which is the
-    /// layout a 24-bit ZPixmap has. Asking for 32 bits on a 24-deep pixmap is
-    /// rejected with BadMatch; leaving the padding implicit is rejected with
-    /// BadLength.
-    fn upload(&self, x: i16, y: i16, w: u16, h: u16, pixels: &[u8]) -> Result<(), String> {
-        let bgr = self.image_lsb;
-        let mut data = Vec::with_capacity(pixels.len());
-        for chunk in pixels.chunks_exact(4) {
-            if bgr {
-                data.extend([chunk[2], chunk[1], chunk[0], 255]);
-            } else {
-                data.extend([chunk[0], chunk[1], chunk[2], 255]);
-            }
-        }
-        self.c
-            .put_image(
-                ImageFormat::Z_PIXMAP,
-                self.back,
-                self.gc,
-                w,
-                h,
-                x,
-                y,
-                0,
-                self.depth,
-                data.as_slice(),
-            )
-            .map_err(|e| e.to_string())?
-            .check()
-            .map_err(|e| e.to_string())
-    }
-
-    /// Draw a picture scaled by cropping so it fills the rectangle, the way
-    /// `fill` scales a wallpaper. Nothing is stretched out of shape.
-    fn image_fill(&self, r: Rectangle, image: &image::RgbaImage) -> Result<(), String> {
-        let (iw, ih) = (image.width(), image.height());
-        if iw == 0 || ih == 0 || r.width == 0 || r.height == 0 {
-            return Ok(());
-        }
-        let scale = f64::from(r.width) / f64::from(iw);
-        let scale = scale.max(f64::from(r.height) / f64::from(ih));
-        let tw = (f64::from(iw) * scale).round().max(f64::from(r.width)) as u32;
-        let th = (f64::from(ih) * scale).round().max(f64::from(r.height)) as u32;
-        let scaled = image::imageops::resize(image, tw, th, image::imageops::FilterType::Triangle);
-        let x0 = (tw - u32::from(r.width)) / 2;
-        let y0 = (th - u32::from(r.height)) / 2;
-        let mut pixels = Vec::with_capacity(usize::from(r.width) * usize::from(r.height) * 4);
-        for y in y0..y0 + u32::from(r.height) {
-            for x in x0..x0 + u32::from(r.width) {
-                let p = scaled.get_pixel(x, y);
-                pixels.extend_from_slice(&p.0);
-            }
-        }
-        self.upload(r.x, r.y, r.width, r.height, &pixels)
-    }
-
-    fn label(&self, x: i16, y: i16, text: &str, colour: u32, size: f32) -> Result<(), String> {
-        let (w, h, pixels) = self
-            .font
-            .size(size)
-            .render(text, colour, self.palette.background);
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        self.upload(x, y, w as u16, h as u16, &pixels)
-    }
-
-    fn label_on(
-        &self,
-        x: i16,
-        y: i16,
-        text: &str,
-        colour: u32,
-        bg: u32,
-        size: f32,
-    ) -> Result<(), String> {
-        let (w, h, pixels) = self.font.size(size).render(text, colour, bg);
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        self.upload(x, y, w as u16, h as u16, &pixels)
-    }
-
-    fn button(&self, r: Rectangle, text: &str, active: bool, enabled: bool) -> Result<(), String> {
-        let (bg, fg) = if !enabled {
-            (self.palette.background, self.palette.border)
-        } else if active {
-            (self.palette.accent, self.palette.background)
-        } else {
-            (self.palette.surface, self.palette.foreground)
-        };
-        self.fill(bg, r)?;
-        self.fill(
-            self.palette.border,
-            Rectangle {
-                width: r.width,
-                height: 1,
-                ..r
-            },
-        )?;
-        let (_, text_h, _) = self.font.size(13.0).render(text, fg, bg);
-        let y = r.y + (i16::try_from(text_h).unwrap_or(0) - 8).max(0) / 2;
-        self.label_on(r.x + 8, y, text, fg, bg, 13.0)
-    }
-
     /// The first of `labels` that fits a button `width` pixels wide, else
     /// the last (shortest) one.
     fn fit<'a>(&self, labels: &[&'a str], width: u16) -> &'a str {
-        let font = self.font.size(13.0);
         labels
             .iter()
             .copied()
-            .find(|t| font.width(t) + 16.0 <= f32::from(width))
+            .find(|t| i32::from(self.width(t, 13.0)) + 16 <= i32::from(width))
             .or_else(|| labels.last().copied())
             .unwrap_or("")
     }
@@ -869,6 +636,180 @@ impl App {
     /// True when the file was tried and cannot be shown.
     fn unreadable(&self, path: &Path) -> bool {
         self.thumbs.get(path).is_some_and(|t| t.image.is_none())
+    }
+}
+
+/// Painting one tile of the window: the app, and the NIRUKIT canvas the
+/// shell lends for the tile (every operation is clipped to it).
+pub struct Painter<'a> {
+    app: &'a App,
+    cv: RefCell<&'a mut Canvas>,
+}
+
+impl std::ops::Deref for Painter<'_> {
+    type Target = App;
+    fn deref(&self) -> &App {
+        self.app
+    }
+}
+
+fn kit_rect(r: Rectangle) -> Rect {
+    Rect::new(
+        i32::from(r.x),
+        i32::from(r.y),
+        i32::from(r.width),
+        i32::from(r.height),
+    )
+}
+
+impl Painter<'_> {
+    /// A one-pixel focus ring just outside a control.
+    fn ring(&self, r: Rectangle) -> Result<(), String> {
+        let outer = Rectangle {
+            x: r.x - 2,
+            y: r.y - 2,
+            width: r.width + 4,
+            height: r.height + 4,
+        };
+        for edge in [
+            Rectangle {
+                width: outer.width,
+                height: 1,
+                ..outer
+            },
+            Rectangle {
+                y: outer.y + outer.height as i16 - 1,
+                width: outer.width,
+                height: 1,
+                ..outer
+            },
+            Rectangle {
+                width: 1,
+                height: outer.height,
+                ..outer
+            },
+            Rectangle {
+                x: outer.x + outer.width as i16 - 1,
+                width: 1,
+                height: outer.height,
+                ..outer
+            },
+        ] {
+            self.fill(self.palette.foreground, edge)?;
+        }
+        Ok(())
+    }
+
+    /// Limit drawing to one rectangle, or lift the limit.
+    fn clip(&self, rect: Option<Rectangle>) -> Result<(), String> {
+        let mut cv = self.cv.borrow_mut();
+        match rect {
+            Some(r) => cv.set_clip(kit_rect(r)),
+            None => cv.unclip(),
+        }
+        Ok(())
+    }
+
+    fn fill(&self, colour: u32, rect: Rectangle) -> Result<(), String> {
+        if rect.width == 0 || rect.height == 0 {
+            return Ok(());
+        }
+        self.cv.borrow_mut().fill(kit_rect(rect), colour);
+        Ok(())
+    }
+
+    /// Copy RGBA pixels into the tile.
+    fn upload(&self, x: i16, y: i16, w: u16, h: u16, pixels: &[u8]) -> Result<(), String> {
+        let data: Vec<u32> = pixels
+            .chunks_exact(4)
+            .map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]))
+            .collect();
+        let r = Rect::new(i32::from(x), i32::from(y), i32::from(w), i32::from(h));
+        self.cv.borrow_mut().blit(r, &data);
+        Ok(())
+    }
+
+    /// True when `r` reaches into the tile being painted: a picture is
+    /// scaled only for the tiles it shows in.
+    fn sees(&self, r: Rectangle) -> bool {
+        self.cv.borrow().sees(&kit_rect(r))
+    }
+
+    /// Draw a picture scaled by cropping so it fills the rectangle, the way
+    /// `fill` scales a wallpaper. Nothing is stretched out of shape.
+    fn image_fill(&self, r: Rectangle, image: &image::RgbaImage) -> Result<(), String> {
+        let (iw, ih) = (image.width(), image.height());
+        if iw == 0 || ih == 0 || r.width == 0 || r.height == 0 || !self.sees(r) {
+            return Ok(());
+        }
+        let scale = f64::from(r.width) / f64::from(iw);
+        let scale = scale.max(f64::from(r.height) / f64::from(ih));
+        let tw = (f64::from(iw) * scale).round().max(f64::from(r.width)) as u32;
+        let th = (f64::from(ih) * scale).round().max(f64::from(r.height)) as u32;
+        let scaled = image::imageops::resize(image, tw, th, image::imageops::FilterType::Triangle);
+        let x0 = (tw - u32::from(r.width)) / 2;
+        let y0 = (th - u32::from(r.height)) / 2;
+        let mut pixels = Vec::with_capacity(usize::from(r.width) * usize::from(r.height) * 4);
+        for y in y0..y0 + u32::from(r.height) {
+            for x in x0..x0 + u32::from(r.width) {
+                let p = scaled.get_pixel(x, y);
+                pixels.extend_from_slice(&p.0);
+            }
+        }
+        self.upload(r.x, r.y, r.width, r.height, &pixels)
+    }
+
+    fn label(&self, x: i16, y: i16, text: &str, colour: u32, size: f32) -> Result<(), String> {
+        self.label_on(x, y, text, colour, self.palette.background, size)
+    }
+
+    /// A label on its own background box (the text's advance by the font's
+    /// ascent and descent), glyphs at their exact positions and clipped to
+    /// the box, as the window has always drawn them.
+    fn label_on(
+        &self,
+        x: i16,
+        y: i16,
+        text: &str,
+        colour: u32,
+        bg: u32,
+        size: f32,
+    ) -> Result<(), String> {
+        let size = self.size(size);
+        let mut t = self.text.borrow_mut();
+        let w = t.width(text, size).max(1);
+        let h = (size.ascent + t.descent(size).ceil().abs() as i32).max(1);
+        let area = Rect::new(i32::from(x), i32::from(y), w, h);
+        let mut cv = self.cv.borrow_mut();
+        let clip = cv.clip();
+        let shown = area.intersect(&clip);
+        cv.fill(shown, bg);
+        cv.set_clip(shown);
+        t.draw_subpixel(&mut cv, area.x, area.y, text, size, colour);
+        cv.set_clip(clip);
+        Ok(())
+    }
+
+    fn button(&self, r: Rectangle, text: &str, active: bool, enabled: bool) -> Result<(), String> {
+        let (bg, fg) = if !enabled {
+            (self.palette.background, self.palette.border)
+        } else if active {
+            (self.palette.accent, self.palette.background)
+        } else {
+            (self.palette.surface, self.palette.foreground)
+        };
+        self.fill(bg, r)?;
+        self.fill(
+            self.palette.border,
+            Rectangle {
+                width: r.width,
+                height: 1,
+                ..r
+            },
+        )?;
+        let text_h = self.line_h(13.0);
+        let y = r.y + (text_h - 8).max(0) / 2;
+        self.label_on(r.x + 8, y, text, fg, bg, 13.0)
     }
 
     /// Draw the whole window. One function so a click and a repaint can never
@@ -1377,6 +1318,15 @@ impl App {
         visible: preview::Area,
         thumb: &image::RgbaImage,
     ) -> Result<(), String> {
+        let shown = Rectangle {
+            x: visible.x as i16,
+            y: visible.y as i16,
+            width: visible.w as u16,
+            height: visible.h as u16,
+        };
+        if !self.sees(shown) {
+            return Ok(());
+        }
         let (tw, th) = (i64::from(thumb.width()), i64::from(thumb.height()));
         let sx = |x: i32| (i64::from(x - placed.x) * tw / i64::from(placed.w.max(1))).clamp(0, tw);
         let sy = |y: i32| (i64::from(y - placed.y) * th / i64::from(placed.h.max(1))).clamp(0, th);
@@ -1406,13 +1356,6 @@ impl App {
             visible.h as u16,
             scaled.as_raw(),
         )
-    }
-
-    pub fn flush(&self) -> Result<(), String> {
-        self.c
-            .copy_area(self.back, self.win, self.gc, 0, 0, 0, 0, self.w, self.h)
-            .map_err(|e| e.to_string())?;
-        self.c.flush().map_err(|e| e.to_string())
     }
 }
 
@@ -2281,6 +2224,12 @@ impl ApplyJob {
         }
     }
 
+    /// When the window stops waiting, or `None` when nothing is running.
+    pub fn deadline(&self) -> Option<Instant> {
+        let limit = backend::APPLY_DEADLINE + backend::READ_DEADLINE * 2 + Duration::from_secs(1);
+        self.started.map(|at| at + limit)
+    }
+
     /// How long the window still waits, or `None` when nothing is running.
     /// The worker's own deadline stops niructl first; this is the backstop.
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
@@ -2337,20 +2286,12 @@ pub struct Keys {
 }
 
 impl Keys {
-    pub fn new(c: &RustConnection) -> Result<Self, String> {
-        let setup = c.setup();
-        let count = setup.max_keycode - setup.min_keycode + 1;
-        let map = c
-            .get_keyboard_mapping(setup.min_keycode, count)
-            .map_err(|e| e.to_string())?
-            .reply()
-            .map_err(|e| e.to_string())?;
-        let per = map.keysyms_per_keycode.max(1) as usize;
-        let table = map.keysyms.chunks(per).map(<[u32]>::to_vec).collect();
-        Ok(Self {
-            table,
-            min: setup.min_keycode,
-        })
+    /// From the core keyboard map: the first keycode, keysyms per keycode
+    /// and every keysym (what NIRUKIT's shell hands over).
+    pub fn from_map(min: u8, per: u8, keysyms: &[u32]) -> Self {
+        let per = usize::from(per.max(1));
+        let table = keysyms.chunks(per).map(<[u32]>::to_vec).collect();
+        Self { table, min }
     }
 
     /// The keysym this keycode produces with these modifiers.
@@ -2648,91 +2589,196 @@ enum Flow {
     Quit,
 }
 
-/// The event loop. Returns when the window is closed.
-///
-/// Nothing here runs on a timer. The loop sleeps in `poll` on the X
-/// connection, the inotify watch and the workers' wake-up pipe, with a
-/// timeout only while a debounced refresh is pending.
-pub fn run(app: &mut App, state: &mut State, _palette: Palette) -> Result<(), String> {
-    // The window's own RandR list decides which screens exist, so the two
-    // never disagree about a screen that was plugged in a moment ago.
-    sync_screens(app, state);
-    app.watch(state);
-    let mut ui = Ui {
-        dirty: true,
-        ..Ui::default()
-    };
-    request_visible_previews(app, state);
-    let mut queued: Option<Event> = None;
-    loop {
-        loop {
-            let event = match queued.take() {
-                Some(event) => event,
-                None => match app.c.poll_for_event().map_err(|e| e.to_string())? {
-                    Some(event) => event,
-                    None => break,
-                },
-            };
-            if handle_event(app, state, &mut ui, event)? == Flow::Quit {
-                return Ok(());
-            }
+/// The window: the app, the desktop state and what the loop keeps between
+/// events.
+pub struct Win {
+    app: App,
+    state: State,
+    ui: Ui,
+    quit: bool,
+}
+
+impl Win {
+    pub fn new(mut app: App, mut state: State) -> Self {
+        // The window's own RandR list decides which screens exist, so the
+        // two never disagree about a screen that was plugged in a moment ago.
+        sync_screens(&app, &mut state);
+        app.watch(&state);
+        request_visible_previews(&mut app, &state);
+        Self {
+            app,
+            state,
+            ui: Ui::default(),
+            quit: false,
         }
-        app.wake.drain();
-        if app.collect_thumbs() {
-            ui.dirty = true;
-        }
-        if collect_apply(app, state) {
-            ui.dirty = true;
-        }
-        if collect_import(app, state, &mut ui.import) {
-            ui.dirty = true;
-        }
+    }
+
+    /// Finished previews, Applies and copies, file changes and a monitor
+    /// change. True when the window must be painted again.
+    fn housekeeping(&mut self) -> bool {
+        let (app, state, ui) = (&mut self.app, &mut self.state, &mut self.ui);
+        let mut dirty = app.collect_thumbs();
+        dirty |= collect_apply(app, state);
+        dirty |= collect_import(app, state, &mut ui.import);
         if app.watcher.drain() {
             app.debounce.note(Instant::now());
         }
-        if app.screens_dirty {
+        if app.screens_changed.take().is_some() {
             // A monitor change is refreshed at once: the screen choice and
             // the per-screen plan depend on it.
-            app.screens_dirty = false;
-            app.reread_screens();
             refresh_now(app, state);
-            ui.dirty = true;
+            dirty = true;
         } else if !state.busy && app.debounce.take(Instant::now()) {
             refresh_now(app, state);
-            ui.dirty = true;
+            dirty = true;
         }
-        if ui.dirty {
-            // A resize or a shorter list can leave the grid scrolled past
-            // its end.
-            let l = layout(app.w, app.h);
-            state.scroll = state.scroll.min(max_scroll(state, &l));
-            app.palette = state.palette;
-            if ui.help {
-                paint_help(app)?;
-            } else if let Some(view) = &ui.import {
-                paint_import(app, view)?;
-            } else {
-                app.paint(state, ui.focus, ui.drag.is_some())?;
-            }
-            app.flush()?;
-            ui.dirty = false;
-        }
-        request_visible_previews(app, state);
-        app.c.flush().map_err(|e| e.to_string())?;
-        // Painting waits for replies, which can queue events without the
-        // socket being readable; handle those before sleeping.
-        if let Some(event) = app.c.poll_for_event().map_err(|e| e.to_string())? {
-            queued = Some(event);
-            continue;
-        }
-        let timeout = if state.busy {
-            // Waiting for the Apply worker, which wakes the loop itself.
-            app.apply_job.remaining(Instant::now())
-        } else {
-            app.debounce.timeout(Instant::now())
-        };
-        wait_for_input(app, timeout);
+        dirty
     }
+}
+
+fn redraw(dirty: bool) -> Redraw {
+    if dirty {
+        Redraw::Full
+    } else {
+        Redraw::None
+    }
+}
+
+impl shell::App for Win {
+    fn paint(&mut self, f: &mut Frame) {
+        let painter = Painter {
+            app: &self.app,
+            cv: RefCell::new(&mut *f.cv),
+        };
+        let _ = if self.ui.help {
+            paint_help(&painter)
+        } else if let Some(view) = &self.ui.import {
+            paint_import(&painter, view)
+        } else {
+            painter.paint(&self.state, self.ui.focus, self.ui.drag.is_some())
+        };
+        painter.cv.borrow_mut().unclip();
+    }
+
+    /// Every redraw is whole.
+    fn dirty(&mut self, _out: &mut Vec<Rect>) {}
+
+    fn resize(&mut self, w: i32, h: i32) {
+        // Paint for the real size: a tiling window manager may give less
+        // than the size hints ask for.
+        self.app.w = w.clamp(1, i32::from(u16::MAX)) as u16;
+        self.app.h = h.clamp(1, i32::from(u16::MAX)) as u16;
+    }
+
+    fn prepare(&mut self, _text: &mut Text, _theme: &nirukit::theme::Theme) {
+        // A resize or a shorter list can leave the grid scrolled past its
+        // end.
+        let l = layout(self.app.w, self.app.h);
+        self.state.scroll = self.state.scroll.min(max_scroll(&self.state, &l));
+        self.app.palette = self.state.palette;
+        self.ui.dirty = false;
+        request_visible_previews(&mut self.app, &self.state);
+    }
+
+    fn key(&mut self, _k: &KeyEv) -> Redraw {
+        Redraw::None
+    }
+
+    fn mouse(&mut self, _m: Mouse) -> Redraw {
+        Redraw::None
+    }
+
+    fn poll(&mut self) -> Redraw {
+        redraw(self.housekeeping())
+    }
+
+    /// A debounced refresh, a monitor change, or the backstop of a running
+    /// Apply.
+    fn next_tick(&self) -> Option<Instant> {
+        let app = &self.app;
+        let pending = if self.state.busy {
+            app.apply_job.deadline()
+        } else {
+            app.debounce.due_at()
+        };
+        [pending, app.screens_changed].into_iter().flatten().min()
+    }
+
+    fn tick(&mut self) -> Redraw {
+        redraw(self.housekeeping())
+    }
+
+    fn visible(&mut self, _v: bool) {}
+
+    fn title(&self) -> &str {
+        APP_NAME
+    }
+
+    fn wants_quit(&self) -> bool {
+        self.quit
+    }
+
+    fn keyboard(&mut self, min_keycode: u8, per: u8, keysyms: &[u32]) {
+        self.app.keys = Keys::from_map(min_keycode, per, keysyms);
+    }
+
+    fn opened(&mut self, x: &mut X) {
+        if let Err(error) = self.app.opened(x) {
+            eprintln!("niruwallpaper: {error}");
+        }
+    }
+
+    fn event(&mut self, x: &mut X, ev: &Event) -> Option<Redraw> {
+        match ev {
+            Event::KeyPress(_)
+            | Event::ButtonPress(_)
+            | Event::ButtonRelease(_)
+            | Event::MotionNotify(_)
+            | Event::FocusIn(_)
+            | Event::RandrScreenChangeNotify(_) => {}
+            Event::PropertyNotify(e) if e.atom == self.app.wallpaper_state => {}
+            _ => return None,
+        }
+        match handle_event(&mut self.app, &mut self.state, &mut self.ui, x, ev) {
+            Ok(Flow::Continue) => {}
+            Ok(Flow::Quit) => self.quit = true,
+            Err(error) => {
+                eprintln!("niruwallpaper: {error}");
+                self.quit = true;
+            }
+        }
+        Some(redraw(std::mem::take(&mut self.ui.dirty)))
+    }
+
+    fn wake_fd(&self) -> Option<i32> {
+        Some(self.app.watcher.fd())
+    }
+
+    fn fd_ready(&mut self) -> Redraw {
+        redraw(self.housekeeping())
+    }
+}
+
+/// The event loop (NIRUKIT's shell). Returns when the window is closed.
+///
+/// Nothing here runs on a timer. The loop sleeps in `poll` on the X
+/// connection, the inotify watch and the workers' waker, with a timeout
+/// only while a debounced refresh or an Apply is pending.
+pub fn run(win: &mut Win, conn: (RustConnection, usize), started: Instant) -> Result<(), String> {
+    let opts = shell::Opts {
+        title: APP_NAME,
+        class: APP_ID,
+        size: (WIDTH, HEIGHT),
+        pos: (0, 0),
+        min: (i32::from(MIN_WIDTH), i32::from(MIN_HEIGHT)),
+        kind: Kind::Normal,
+        // No window icon of its own (the desktop entry's icon is used).
+        icon: |_| Vec::new(),
+        watch: Vec::new(),
+        claim: None,
+        conn: Some(conn),
+    };
+    shell::run(win, opts, started).map_err(|error| error.to_string())
 }
 
 /// Take a fresh report from the desktop now, and follow it everywhere the
@@ -2747,33 +2793,24 @@ fn refresh_now(app: &mut App, state: &mut State) {
 }
 
 /// Handle one X event.
+///
+/// NIRUKIT's shell handles the window's own events (exposure, a new size,
+/// the keyboard map, closing); the app takes the rest first.
 fn handle_event(
     app: &mut App,
     state: &mut State,
     ui: &mut Ui,
-    event: Event,
+    x: &X,
+    event: &Event,
 ) -> Result<Flow, String> {
-    match event {
-        Event::Expose(e) if e.count == 0 => ui.dirty = true,
-        Event::ConfigureNotify(e) => {
-            if e.width != app.w || e.height != app.h {
-                // Paint for the real size: a tiling window manager may give
-                // less than the size hints ask for.
-                app.w = e.width.max(1);
-                app.h = e.height.max(1);
-                app.resize_backing()?;
-                ui.dirty = true;
-            }
-        }
+    match *event {
         // Coming back to the window is when a change made elsewhere is
         // most likely; grabs (a window manager shortcut) are not a return.
         Event::FocusIn(e) if e.mode == NotifyMode::NORMAL && e.detail != NotifyDetail::POINTER => {
             app.debounce.note(Instant::now());
         }
         // NIRUWM published what it rendered.
-        Event::PropertyNotify(e)
-            if e.window == app.root && e.atom == atom_id(&app.atoms, WALLPAPER_STATE) =>
-        {
+        Event::PropertyNotify(e) if e.window == x.root && e.atom == app.wallpaper_state => {
             app.debounce.note(Instant::now());
         }
         Event::KeyPress(e) => {
@@ -2908,17 +2945,9 @@ fn handle_event(
             ui.drag = None;
             ui.dirty = true;
         }
-        Event::ClientMessage(e) => {
-            if e.type_ == atom_id(&app.atoms, "WM_PROTOCOLS") {
-                return Ok(Flow::Quit);
-            }
-        }
         Event::RandrScreenChangeNotify(_) => {
-            app.screens_dirty = true;
-        }
-        // A new layout (setxkbmap, a plugged-in keyboard).
-        Event::MappingNotify(e) if e.request == Mapping::KEYBOARD => {
-            app.keys = Keys::new(&app.c)?;
+            app.reread_screens(x);
+            app.screens_changed.get_or_insert_with(Instant::now);
         }
         _ => {}
     }
@@ -2975,28 +3004,6 @@ pub fn sync_screen_names(names: impl IntoIterator<Item = String>, state: &mut St
             false,
         );
     }
-}
-
-/// Block until the X server, a watched file or a worker has something to
-/// say, or until `timeout` (a pending debounced refresh) runs out.
-///
-/// With nothing pending there is no timeout at all: an idle window sleeps
-/// until something happens.
-fn wait_for_input(app: &App, timeout: Option<Duration>) {
-    use std::os::unix::io::AsRawFd;
-    let mut fds =
-        [app.c.stream().as_raw_fd(), app.watcher.fd(), app.wake.fd()].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-    let ms = match timeout {
-        // Round up, so the loop never wakes a millisecond early and spins.
-        Some(t) => t.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32,
-        None => -1,
-    };
-    // SAFETY: a live array of pollfd structures and its length.
-    let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
 }
 
 /// Start the staged change on a worker thread and show "Applying…".
@@ -3527,7 +3534,7 @@ fn collect_import(app: &mut App, state: &mut State, view: &mut Option<ImportView
 }
 
 /// The "Add pictures" view.
-fn paint_import(app: &App, view: &ImportView) -> Result<(), String> {
+fn paint_import(app: &Painter, view: &ImportView) -> Result<(), String> {
     let l = import_layout(app.w, app.h);
     app.fill(
         app.palette.background,
@@ -3610,12 +3617,11 @@ fn paint_import(app: &App, view: &ImportView) -> Result<(), String> {
         enabled,
     )?;
     app.button(l.cancel, "Cancel", false, !view.copying)?;
-    app.label(PAD, l.copy.y + 40, &view.message, app.palette.muted, 12.0)?;
-    app.flush()
+    app.label(PAD, l.copy.y + 40, &view.message, app.palette.muted, 12.0)
 }
 
 /// The help view: the same window, the controls on screen.
-fn paint_help(app: &App) -> Result<(), String> {
+fn paint_help(app: &Painter) -> Result<(), String> {
     app.fill(
         app.palette.background,
         Rectangle {
@@ -3641,8 +3647,7 @@ fn paint_help(app: &App) -> Result<(), String> {
         "Press any key to return",
         app.palette.muted,
         12.0,
-    )?;
-    app.flush()
+    )
 }
 
 #[cfg(test)]
