@@ -88,16 +88,22 @@ niruwallpaper --help
 
 | Key | Action |
 |---|---|
+| `?` / `F1` | Show the keys |
 | `Tab` / `Shift+Tab` | Move between every control; the focus ring shows where you are |
-| Arrows | Choose a picture in the grid |
+| Arrows (or `H` `J` `K` `L`) | Choose a picture in the grid |
 | `PageUp` / `PageDown`, `Home` / `End` | Move a page, or to the first or last picture |
 | `Space` | Choose the picture, or press the focused control |
 | `Enter` | Apply, or press the focused control |
 | `Ctrl+D` | Discard the staged change |
+| `D` | Move the focus back (with nothing focused: discard the staged change) |
 | `A` | Return to the picture grid |
 | `S` | Switch the theme picture between Art and Signature (takes effect at once) |
-| `F1` | Show or hide help |
-| `Esc` or `q` | Close |
+| `Esc`, `q`, `Ctrl+Q` or `Ctrl+W` | Close (`Esc` and `q` close the "Add pictures" list first) |
+
+The help overlay is drawn from the same key table the window dispatches
+from, so it always matches the keys. With `NIRU_UI_SCALE` or `ui_scale` in
+`~/.config/niruwm/appearance.toml` (else `Xft.dpi`) the window follows the
+suite's HiDPI scale.
 
 The mouse wheel scrolls the grid by a row (with `Shift`, by a page); it never
 chooses a picture. Only the left button presses controls. The range and total

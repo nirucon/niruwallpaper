@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased (p5-kit2): 0.5.0
+
+The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,
+`nirukit::look`); needs NIRUKIT 0.6.0.
+
+- `?` and `F1` open the suite's help overlay over the window, drawn from
+  the same key table the window dispatches from (`src/keymap.rs`), so the
+  help and the keys cannot drift apart. It replaces the full-window help
+  page. `Esc`, `?`, `F1`, `q` or a click outside closes it (any key used
+  to); `Ctrl+D` still discards the staged change over it. It also opens over
+  the "Add pictures" list.
+- `Ctrl+Q` and `Ctrl+W` close the window, also from the "Add pictures"
+  list. Keypad `Enter` applies like `Enter`.
+- All earlier keys keep working: `Esc`, `q`, `Tab`, `Shift+Tab`, the
+  arrows and `h` `j` `k` `l`, PgUp/PgDn, Home/End, `Space`, `Enter`,
+  `Ctrl+D`, `d`, `a`, `s`, in either case. Ctrl or Alt held with a key that
+  has no Ctrl or Alt binding (for example `Ctrl+S`, `Alt+Q`) no longer does
+  what the bare key does; those never were keys of their own.
+- HiDPI: the window lays out in logical pixels and draws them, the
+  pictures included, at the suite's scale (`NIRU_UI_SCALE`, `ui_scale` in
+  `~/.config/niruwm/appearance.toml`, else `Xft.dpi`), and opens at its size
+  times that scale. At scale 1 nothing changes: the golden images other
+  than help match 0.4.0.
+- Errors read "Could not apply the wallpaper: REASON" (reading the
+  settings, switching the theme picture and opening the folder likewise).
+
 ## 0.4.0
 
 Built on [NIRUKIT](https://github.com/nirucon/nirukit), the shared X11

@@ -15,8 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::keymap::{self, K};
 use nirukit::{
     canvas::{Canvas, Rect},
+    keys::{self, Help, Keymap},
+    look,
     shell::{self, Frame, KeyEv, Mouse, Redraw},
     text::{Size, Text},
     x::{Kind, X},
@@ -377,6 +380,11 @@ pub struct App {
     text: RefCell<Text>,
     /// NIRUWM's font size over the 15 points the layout was made for.
     scale: f32,
+    /// The suite's HiDPI factor (1 normally): the layout is in logical
+    /// pixels (`w`, `h`), painted this many times larger.
+    hidpi: f32,
+    /// The window's size in its own pixels (`w`, `h` times `hidpi`).
+    phys: (i32, i32),
     keys: Keys,
     /// Decoded previews, so a repaint never decodes an image. A failure is
     /// kept too, so a broken file is not retried on every repaint.
@@ -477,6 +485,8 @@ impl App {
             palette,
             text: RefCell::new(text),
             scale,
+            hidpi: 1.0,
+            phys: (i32::from(WIDTH), i32::from(HEIGHT)),
             keys: Keys::from_map(8, 1, &[]),
             thumbs: thumbs::Cache::new(PREVIEW_CACHE),
             in_flight: std::collections::HashSet::new(),
@@ -539,6 +549,17 @@ impl App {
         // its screens; a server without RandR keeps working without them.
         let _ =
             x.c.randr_select_input(x.root, x11rb::protocol::randr::NotifyMask::SCREEN_CHANGE);
+        if look::scale() != 1.0 {
+            // HiDPI: the window opens at its size times the scale (before
+            // it is mapped, so the window manager sees that size).
+            x.c.configure_window(
+                x.win,
+                &ConfigureWindowAux::new()
+                    .width(look::px(i32::from(WIDTH)) as u32)
+                    .height(look::px(i32::from(HEIGHT)) as u32),
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -654,6 +675,26 @@ impl std::ops::Deref for Painter<'_> {
     }
 }
 
+/// A logical rectangle in the window's pixels at the HiDPI `scale`: both
+/// edges are rounded, so neighbours still meet. Unchanged at 1.
+fn scaled(r: Rect, scale: f32) -> Rect {
+    if scale == 1.0 {
+        return r;
+    }
+    let edge = |v: i32| (v as f32 * scale).round() as i32;
+    let (x, y) = (edge(r.x), edge(r.y));
+    Rect::new(x, y, edge(r.x + r.w) - x, edge(r.y + r.h) - y)
+}
+
+/// Window pixels back to logical ones (the pointer).
+fn unscaled(v: i16, scale: f32) -> i16 {
+    if scale == 1.0 {
+        v
+    } else {
+        (f32::from(v) / scale).round() as i16
+    }
+}
+
 fn kit_rect(r: Rectangle) -> Rect {
     Rect::new(
         i32::from(r.x),
@@ -701,11 +742,16 @@ impl Painter<'_> {
         Ok(())
     }
 
+    /// A logical rectangle in the window's pixels (HiDPI; the same at 1).
+    fn phys(&self, r: Rectangle) -> Rect {
+        scaled(kit_rect(r), self.hidpi)
+    }
+
     /// Limit drawing to one rectangle, or lift the limit.
     fn clip(&self, rect: Option<Rectangle>) -> Result<(), String> {
         let mut cv = self.cv.borrow_mut();
         match rect {
-            Some(r) => cv.set_clip(kit_rect(r)),
+            Some(r) => cv.set_clip(self.phys(r)),
             None => cv.unclip(),
         }
         Ok(())
@@ -715,17 +761,16 @@ impl Painter<'_> {
         if rect.width == 0 || rect.height == 0 {
             return Ok(());
         }
-        self.cv.borrow_mut().fill(kit_rect(rect), colour);
+        self.cv.borrow_mut().fill(self.phys(rect), colour);
         Ok(())
     }
 
-    /// Copy RGBA pixels into the tile.
-    fn upload(&self, x: i16, y: i16, w: u16, h: u16, pixels: &[u8]) -> Result<(), String> {
+    /// Copy RGBA pixels into the tile at `r` (the window's pixels).
+    fn upload(&self, r: Rect, pixels: &[u8]) -> Result<(), String> {
         let data: Vec<u32> = pixels
             .chunks_exact(4)
             .map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]))
             .collect();
-        let r = Rect::new(i32::from(x), i32::from(y), i32::from(w), i32::from(h));
         self.cv.borrow_mut().blit(r, &data);
         Ok(())
     }
@@ -733,7 +778,7 @@ impl Painter<'_> {
     /// True when `r` reaches into the tile being painted: a picture is
     /// scaled only for the tiles it shows in.
     fn sees(&self, r: Rectangle) -> bool {
-        self.cv.borrow().sees(&kit_rect(r))
+        self.cv.borrow().sees(&self.phys(r))
     }
 
     /// Draw a picture scaled by cropping so it fills the rectangle, the way
@@ -743,6 +788,14 @@ impl Painter<'_> {
         if iw == 0 || ih == 0 || r.width == 0 || r.height == 0 || !self.sees(r) {
             return Ok(());
         }
+        // HiDPI: the picture is scaled for the window's pixels.
+        let p = self.phys(r);
+        let r = Rectangle {
+            x: p.x as i16,
+            y: p.y as i16,
+            width: p.w.max(1) as u16,
+            height: p.h.max(1) as u16,
+        };
         let scale = f64::from(r.width) / f64::from(iw);
         let scale = scale.max(f64::from(r.height) / f64::from(ih));
         let tw = (f64::from(iw) * scale).round().max(f64::from(r.width)) as u32;
@@ -757,7 +810,7 @@ impl Painter<'_> {
                 pixels.extend_from_slice(&p.0);
             }
         }
-        self.upload(r.x, r.y, r.width, r.height, &pixels)
+        self.upload(kit_rect(r), &pixels)
     }
 
     fn label(&self, x: i16, y: i16, text: &str, colour: u32, size: f32) -> Result<(), String> {
@@ -776,11 +829,17 @@ impl Painter<'_> {
         bg: u32,
         size: f32,
     ) -> Result<(), String> {
-        let size = self.size(size);
+        // HiDPI: the text at its size times the scale, at the scaled place.
+        let size = self.size(if self.hidpi == 1.0 {
+            size
+        } else {
+            size * self.hidpi
+        });
         let mut t = self.text.borrow_mut();
         let w = t.width(text, size).max(1);
         let h = (size.ascent + t.metrics(size.px).descent.ceil().abs() as i32).max(1);
-        let area = Rect::new(i32::from(x), i32::from(y), w, h);
+        let at = scaled(Rect::new(i32::from(x), i32::from(y), 0, 0), self.hidpi);
+        let area = Rect::new(at.x, at.y, w, h);
         let mut cv = self.cv.borrow_mut();
         let clip = cv.clip();
         let shown = area.intersect(&clip);
@@ -1351,19 +1410,15 @@ impl Painter<'_> {
             (y1 - y0).min(th - y0).max(1) as u32,
         )
         .to_image();
+        // HiDPI: the part is scaled for the window's pixels.
+        let p = self.phys(shown);
         let scaled = image::imageops::resize(
             &crop,
-            visible.w as u32,
-            visible.h as u32,
+            p.w.max(1) as u32,
+            p.h.max(1) as u32,
             image::imageops::FilterType::Triangle,
         );
-        self.upload(
-            visible.x as i16,
-            visible.y as i16,
-            visible.w as u16,
-            visible.h as u16,
-            scaled.as_raw(),
-        )
+        self.upload(Rect::new(p.x, p.y, p.w.max(1), p.h.max(1)), scaled.as_raw())
     }
 }
 
@@ -2147,7 +2202,7 @@ pub fn finish_apply(state: &mut State, result: ApplyResult) {
     let (status, list) = match result {
         Ok(answer) => answer,
         Err(err) => {
-            state.set_message(err, true);
+            state.set_message(look::could_not("apply the wallpaper", &err), true);
             return;
         }
     };
@@ -2258,8 +2313,6 @@ impl ApplyJob {
 /// point, so one table serves every layout.
 const K_ESCAPE: u32 = 0xff1b;
 const K_TAB: u32 = 0xff09;
-/// Shift+Tab on most layouts.
-const K_ISO_LEFT_TAB: u32 = 0xfe20;
 const K_RETURN: u32 = 0xff0d;
 const K_LEFT: u32 = 0xff51;
 const K_UP: u32 = 0xff52;
@@ -2300,6 +2353,14 @@ impl Keys {
         let per = usize::from(per.max(1));
         let table = keysyms.chunks(per).map(<[u32]>::to_vec).collect();
         Self { table, min }
+    }
+
+    /// The keysym this keycode produces without Shift or AltGr.
+    pub fn base(&self, code: u8) -> u32 {
+        code.checked_sub(self.min)
+            .and_then(|i| self.table.get(i as usize))
+            .and_then(|syms| syms.first().copied())
+            .unwrap_or(0)
     }
 
     /// The keysym this keycode produces with these modifiers.
@@ -2559,30 +2620,13 @@ fn ensure_visible(state: &mut State, l: &Layout) {
     }
 }
 
-/// The help text shown by F1, as lines.
-pub fn help_lines() -> Vec<&'static str> {
-    vec![
-        "Tab / Shift+Tab     move between every control",
-        "Arrows             choose a picture in the grid",
-        "Space              choose the picture or press the focused control",
-        "Enter              apply, or press the focused control",
-        "Ctrl+D             discard the staged changes",
-        "A                  return to the picture grid",
-        "S                  theme picture: switch Art and Signature",
-        "F1                 show or hide this help",
-        "Esc or q           close the window",
-        "PageUp/PageDown    move a page; Home/End to the first or last",
-        "Add pictures       copy pictures from Pictures or Downloads",
-        "A screen name      limits every change to that screen",
-        "All screens        changes the picture every screen inherits",
-    ]
-}
-
 /// What the event loop keeps between events besides the desktop state.
 #[derive(Default)]
 struct Ui {
     focus: Option<Hit>,
-    help: bool,
+    /// The help overlay (`?`, `F1`), drawn from `keymap`.
+    help: Help,
+    keymap: Keymap<K>,
     /// While the scrollbar is dragged: where in the thumb it was taken.
     drag: Option<i16>,
     /// The "Add pictures" list, while it is open.
@@ -2616,7 +2660,10 @@ impl Win {
         Self {
             app,
             state,
-            ui: Ui::default(),
+            ui: Ui {
+                keymap: keymap::table(),
+                ..Ui::default()
+            },
             quit: false,
         }
     }
@@ -2658,20 +2705,32 @@ impl shell::App for Win {
             app: &self.app,
             cv: RefCell::new(&mut *f.cv),
         };
-        let _ = if self.ui.help {
-            paint_help(&painter)
-        } else if let Some(view) = &self.ui.import {
+        let _ = if let Some(view) = &self.ui.import {
             paint_import(&painter, view)
         } else {
             painter.paint(&self.state, self.ui.focus, self.ui.drag.is_some())
         };
         painter.cv.borrow_mut().unclip();
+        // The help overlay last, over everything.
+        let area = Rect::new(0, 0, self.app.phys.0, self.app.phys.1);
+        self.ui
+            .help
+            .paint(f, area, "NIRU Wallpaper keys", &self.ui.keymap);
     }
 
     /// Every redraw is whole.
     fn dirty(&mut self, _out: &mut Vec<Rect>) {}
 
     fn resize(&mut self, w: i32, h: i32) {
+        // The shell calls this again when the HiDPI scale changes.
+        self.app.phys = (w, h);
+        self.app.hidpi = look::scale();
+        let (w, h) = if self.app.hidpi == 1.0 {
+            (w, h)
+        } else {
+            let s = self.app.hidpi;
+            ((w as f32 / s).round() as i32, (h as f32 / s).round() as i32)
+        };
         // Paint for the real size: a tiling window manager may give less
         // than the size hints ask for.
         self.app.w = w.clamp(1, i32::from(u16::MAX)) as u16;
@@ -2747,6 +2806,46 @@ impl shell::App for Win {
             Event::PropertyNotify(e) if e.atom == self.app.wallpaper_state => {}
             _ => return None,
         }
+        // The help overlay takes the pointer while it is open (in the
+        // window's pixels, as it is drawn).
+        if self.ui.help.open {
+            if let Event::ButtonPress(e) = ev {
+                self.ui.help.mouse(Mouse::Press {
+                    x: i32::from(e.event_x),
+                    y: i32::from(e.event_y),
+                    button: e.detail,
+                });
+                return Some(Redraw::Full);
+            }
+            if matches!(ev, Event::ButtonRelease(_) | Event::MotionNotify(_)) {
+                return Some(Redraw::None);
+            }
+        }
+        // The pointer in logical pixels, as the layout is (HiDPI).
+        let s = self.app.hidpi;
+        let scaled_ev;
+        let ev = match ev {
+            _ if s == 1.0 => ev,
+            Event::ButtonPress(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::ButtonPress(e);
+                &scaled_ev
+            }
+            Event::ButtonRelease(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::ButtonRelease(e);
+                &scaled_ev
+            }
+            Event::MotionNotify(e) => {
+                let mut e = *e;
+                (e.event_x, e.event_y) = (unscaled(e.event_x, s), unscaled(e.event_y, s));
+                scaled_ev = Event::MotionNotify(e);
+                &scaled_ev
+            }
+            _ => ev,
+        };
         match handle_event(&mut self.app, &mut self.state, &mut self.ui, x, ev) {
             Ok(Flow::Continue) => {}
             Ok(Flow::Quit) => self.quit = true,
@@ -2793,7 +2892,7 @@ pub fn run(win: &mut Win, conn: (RustConnection, usize), started: Instant) -> Re
 /// window keeps something derived from it.
 fn refresh_now(app: &mut App, state: &mut State) {
     if let Err(err) = refresh(state) {
-        state.set_message(err, true);
+        state.set_message(look::could_not("read the wallpaper settings", &err), true);
     }
     sync_screens(app, state);
     app.thumbs.forget_changed();
@@ -2826,23 +2925,42 @@ fn handle_event(
             let l = layout(app.w, app.h);
             // Shortcuts compare letters in lower case, so Caps Lock and
             // Shift do not change which shortcut a key is.
-            let key = keyboard::shortcut(app.keys.sym(e.detail, e.state));
-            // Ctrl+D discards; plain D moves focus back. Neither
-            // shadows the plain letters people already use here.
-            let ctrl = e.state.contains(KeyButMask::CONTROL);
-            if ctrl && key == K_D {
+            let sym = app.keys.sym(e.detail, e.state);
+            let key = keyboard::shortcut(sym);
+            // The key as the suite's key table reads it.
+            let k = KeyEv {
+                sym,
+                ctrl: e.state.contains(KeyButMask::CONTROL),
+                shift: e.state.contains(KeyButMask::SHIFT),
+                alt: e.state.contains(KeyButMask::MOD1),
+                logo: e.state.contains(KeyButMask::MOD4),
+                base: app.keys.base(e.detail),
+                ch: shell::keysym_char(sym),
+            };
+            let act = ui.keymap.lookup(&k);
+            // Ctrl+D discards, also over the help; plain D moves focus
+            // back. Neither shadows the plain letters people already use
+            // here.
+            if act == Some(K::Discard) {
                 if !state.busy {
                     state.pending = Pending::default();
                     state.set_message("Discarded staged changes", false);
                 }
                 ui.focus = None;
-                ui.help = false;
+                ui.help.close();
                 return Ok(Flow::Continue);
             }
-            if ui.help {
-                ui.help = false;
-                ui.focus = None;
+            // The help overlay holds every other key while it is open.
+            if ui.help.key(&k) {
                 return Ok(Flow::Continue);
+            }
+            if act == Some(K::Help) {
+                ui.help.show();
+                return Ok(Flow::Continue);
+            }
+            if act == Some(K::Quit) && k.ctrl {
+                // Ctrl+Q and Ctrl+W close from the "Add pictures" list too.
+                return Ok(Flow::Quit);
             }
             if let Some(view) = ui.import.as_mut() {
                 match import_key(view, key, &import_layout(app.w, app.h)) {
@@ -2852,10 +2970,19 @@ fn handle_event(
                 }
                 return Ok(Flow::Continue);
             }
-            if key == K_ISO_LEFT_TAB || e.state.contains(KeyButMask::SHIFT) && key == K_TAB {
+            if act == Some(K::PrevFocus) {
                 ui.focus = move_focus(state, ui.focus, false);
                 return Ok(Flow::Continue);
             }
+            if act.is_none() {
+                // Only the keys of the table act.
+                return Ok(Flow::Continue);
+            }
+            // An arrow, keypad Enter and the rest by their key.
+            let key = match k.sym {
+                keys::sym::KP_ENTER => K_RETURN,
+                _ => key,
+            };
             match handle_key(state, key, &l, ui.focus) {
                 KeyAction::Quit => return Ok(Flow::Quit),
                 KeyAction::Apply => {
@@ -2866,10 +2993,7 @@ fn handle_event(
                 KeyAction::Discard => activate(state, Hit::Cancel),
                 KeyAction::Activate(control) => press(app, state, ui, control),
                 KeyAction::Focus(next) => ui.focus = next,
-                KeyAction::Help => {
-                    ui.help = true;
-                    ui.focus = None;
-                }
+                KeyAction::Help => ui.help.show(),
                 KeyAction::ToggleStyle => run_style(app, state),
                 KeyAction::Redraw | KeyAction::None => {}
             }
@@ -3101,7 +3225,7 @@ pub fn finish_style(state: &mut State, result: ApplyResult) {
         Ok(answer) => answer,
         Err(err) => {
             let text = if state.status.theme_style_reported {
-                format!("Could not switch the theme picture: {err}")
+                look::could_not("switch the theme picture", &err)
             } else {
                 format!("This NIRUWM cannot switch theme pictures; update NIRUX ({err})")
             };
@@ -3307,7 +3431,7 @@ fn press(app: &mut App, state: &mut State, ui: &mut Ui, control: Hit) {
             let dir = wallpaper_dir(state);
             match open_folder(&dir) {
                 Ok(()) => state.set_message(format!("Opened {}", dir.display()), false),
-                Err(err) => state.set_message(err, true),
+                Err(err) => state.set_message(look::could_not("open the folder", &err), true),
             }
         }
         control => activate(state, control),
@@ -3626,36 +3750,6 @@ fn paint_import(app: &Painter, view: &ImportView) -> Result<(), String> {
     )?;
     app.button(l.cancel, "Cancel", false, !view.copying)?;
     app.label(PAD, l.copy.y + 40, &view.message, app.palette.muted, 12.0)
-}
-
-/// The help view: the same window, the controls on screen.
-fn paint_help(app: &Painter) -> Result<(), String> {
-    app.fill(
-        app.palette.background,
-        Rectangle {
-            x: 0,
-            y: 0,
-            width: app.w,
-            height: app.h,
-        },
-    )?;
-    app.label(
-        PAD,
-        PAD - 8,
-        "NIRU Wallpaper — keys",
-        app.palette.foreground,
-        18.0,
-    )?;
-    for (i, line) in help_lines().iter().enumerate() {
-        app.label(PAD, PAD + 40 + i as i16 * 26, line, app.palette.muted, 13.0)?;
-    }
-    app.label(
-        PAD,
-        app.h as i16 - 40,
-        "Press any key to return",
-        app.palette.muted,
-        12.0,
-    )
 }
 
 #[cfg(test)]
@@ -4310,10 +4404,12 @@ fn normal_hints() -> [u32; 18] {
     const P_MIN_SIZE: u32 = 1 << 4;
     let mut hints = [0u32; 18];
     hints[0] = P_SIZE | P_MIN_SIZE;
-    hints[3] = u32::from(WIDTH);
-    hints[4] = u32::from(HEIGHT);
-    hints[5] = u32::from(MIN_WIDTH);
-    hints[6] = u32::from(MIN_HEIGHT);
+    // HiDPI: the sizes times the suite's scale (1 normally).
+    let px = |v: u16| look::px(i32::from(v)).max(1) as u32;
+    hints[3] = px(WIDTH);
+    hints[4] = px(HEIGHT);
+    hints[5] = px(MIN_WIDTH);
+    hints[6] = px(MIN_HEIGHT);
     hints
 }
 

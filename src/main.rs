@@ -7,6 +7,7 @@
 mod backend;
 mod import;
 mod keyboard;
+mod keymap;
 mod preview;
 mod screens;
 mod theme;
