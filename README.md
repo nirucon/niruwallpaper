@@ -160,7 +160,7 @@ NIRUWM publishes what it rendered.
 | `~/.config/niruwm/config.toml` | Every wallpaper setting, written only by `niructl` |
 | `~/Pictures/Wallpapers` | Default directory for your own pictures |
 | `$XDG_CACHE_HOME/niruwallpaper/thumbs-v2` | Regenerable preview cache |
-| `$XDG_CACHE_HOME/niruwallpaper/font-*.txt` | The font `fc-match` found, so later starts skip it (NIRUKIT) |
+| `$XDG_CACHE_HOME/niruwallpaper/font-*.txt` | The font `fc-match` found (Nirufont Mono, else the earlier fonts), so later starts skip it until fontconfig's caches change (NIRUKIT) |
 
 Previews are keyed on the file's path, size, modification time and a sample of
 its content, so a replaced file never shows a stale picture. PNG, JPEG, WebP

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0 (2026-12-12)
+
+Nirufont is the default font; needs NIRUKIT 0.11.0.
+
+- The window draws in Nirufont Mono (NIRUKIT's suite font) when it is
+  installed. The earlier fonts remain the fallback, in the same order as
+  before (JetBrains Mono, its Nerd Font, DejaVu Sans Mono), and NIRUWM's
+  `font_path` still wins when it is set.
+- The remembered `fc-match` answer is asked for again after fontconfig's
+  caches change, so Nirufont installed after the first start is used.
+- The staging line reads "Stage NAME: this replaces the theme wallpaper"
+  (no long dash).
+
 ## 0.5.0 (2026-12-07)
 
 The suite's key standard and look from NIRUKIT 0.6.0 (`nirukit::keys`,

@@ -1,13 +1,13 @@
 [package]
 name = "niruwallpaper"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 description = "Graphical wallpaper settings for the NIRUX desktop"
 
 [dependencies]
-nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.6.0" }
+nirukit = { git = "https://github.com/nirucon/nirukit", tag = "v0.11.0" }
 toml = "0.8"
 x11rb = { version = "0.13", features = ["randr"] }
 # 0.25.8 keeps decode limits and the WebP/BMP decoders available while the

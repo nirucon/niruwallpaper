@@ -2130,7 +2130,7 @@ pub fn select_current(state: &mut State) {
         {
             state.pending.follow_theme = Some(false);
             state.set_message(
-                format!("Stage {name} — this replaces the theme wallpaper"),
+                format!("Stage {name}: this replaces the theme wallpaper"),
                 false,
             );
         } else {
